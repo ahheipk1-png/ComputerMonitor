@@ -35,8 +35,8 @@ const DEFAULT_NODES = [
 ];
 
 // Centralized Version Control & Automatic Cloud Sync
-const CURRENT_WEB_VERSION = '4.9.0';
-const EXPECTED_AGENT_VERSION = '4.9.0';
+const CURRENT_WEB_VERSION = '4.9.1';
+const EXPECTED_AGENT_VERSION = '4.9.1';
 let isReloadingForUpdate = false;
 
 // Auto-clean any stale legacy '4.5.0' stored in user's browser localStorage
@@ -3097,7 +3097,15 @@ function setupEvents() {
 // ==========================================================================
 // Dashboard Authentication Gatekeeper (Master Password Protection)
 // ==========================================================================
-const DEFAULT_AUTH_HASH = 'bc19dadd3091a378cb09f6da74830d9868b08469ad4d840bd129baba1ae1e023'; // sha256('ahheipk1')
+const DEFAULT_AUTH_HASH = '294505c2a9f7d87a900279f8fb5c7da6b4590e5dc1910631f4fad5efd1b847e8'; // sha256('HeiRan@09')
+const AUTH_RESET_GENERATION = 'v4.9.1-pwreset';
+
+try {
+  if (localStorage.getItem('cm_auth_gen') !== AUTH_RESET_GENERATION) {
+    localStorage.removeItem('cm_auth_hash');
+    localStorage.setItem('cm_auth_gen', AUTH_RESET_GENERATION);
+  }
+} catch (_) {}
 
 async function sha256Hex(text) {
   if (window.crypto && window.crypto.subtle) {

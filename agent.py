@@ -78,7 +78,7 @@ try:
 except ImportError:
     HAS_PSUTIL = False
 
-AGENT_VERSION = "4.9.0"
+AGENT_VERSION = "4.9.1"
 
 # Lock Timer State for Delayed Workstation Locking
 CURRENT_LOCK_EVENT = None
@@ -1239,7 +1239,15 @@ def trigger_agent_update():
                 if os.path.exists(new_exe) and os.path.getsize(new_exe) > 1000000:
                     bat_path = os.path.join(exe_dir, "update_agent.bat")
                     with open(bat_path, 'w') as f:
-                        f.write(f"""@echo off\ntimeout /t 2 /nobreak >nul\nmove /y "{new_exe}" "{curr_exe}" >nul\nstart "" "{curr_exe}" --background\ndel "%~f0"\n""")
+                        f.write(
+                            f"@echo off\n"
+                            f"timeout /t 2 /nobreak >nul\n"
+                            f"taskkill /f /im ComputerMonitorAgent.exe >nul 2>&1\n"
+                            f"move /y \"{new_exe}\" \"{curr_exe}\" >nul\n"
+                            f"if exist \"C:\\ComputerMonitor\\ComputerMonitorAgent.exe\" copy /y \"{curr_exe}\" \"C:\\ComputerMonitor\\ComputerMonitorAgent.exe\" >nul 2>&1\n"
+                            f"start \"\" \"{curr_exe}\" --background\n"
+                            f"del \"%~f0\"\n"
+                        )
                     creationflags = 0x08000000 if sys.platform == 'win32' else 0
                     subprocess.Popen(['cmd.exe', '/c', bat_path], creationflags=creationflags)
                     os._exit(0)

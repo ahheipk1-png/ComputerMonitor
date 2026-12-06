@@ -25,7 +25,7 @@ EXE_NAME = "ComputerMonitorAgent.exe"
 TASK_NAME = "ComputerMonitorAgent"
 DASHBOARD_URL = "https://computermonitor.pages.dev"
 METRICS_URL = "http://127.0.0.1:5500/metrics"
-APP_VERSION = "4.9.0"
+APP_VERSION = "4.9.1"
 VERSION_CHECK_URL = "https://computermonitor.pages.dev/version.json"
 
 # Base directory where files live (handle PyInstaller frozen mode)
@@ -154,6 +154,14 @@ def run_cmd_hidden(cmd_list):
     return subprocess.run(cmd_list, capture_output=True, text=True, creationflags=flags)
 
 
+def run_elevated_bat(bat_path):
+    """Execute a batch script with Administrator privileges (requesting UAC if needed)."""
+    if is_admin():
+        return run_cmd_hidden(["cmd.exe", "/c", bat_path])
+    elevated_cmd = f"Start-Process cmd.exe -ArgumentList '/c \"\"{bat_path}\"\"' -Verb RunAs -Wait -WindowStyle Hidden"
+    return run_cmd_hidden(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", elevated_cmd])
+
+
 def get_fleet_id():
     """Retrieve or initialize persistent fleet identifier."""
     for d in get_config_dirs():
@@ -196,7 +204,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ComputerMonitor Control Center")
-        self.geometry("480x630")
+        self.geometry("540x685")
         self.resizable(False, False)
         self.configure(bg="#0f172a")
 
@@ -206,6 +214,7 @@ class App(tk.Tk):
 
         self.proc_running = False
         self.task_installed = False
+        self._last_logged_cloud_ver = None
 
         self.build_ui()
         threading.Thread(target=ensure_agent_exe, daemon=True).start()
@@ -358,77 +367,204 @@ class App(tk.Tk):
                 try:
                     req = urllib.request.Request(
                         f"{VERSION_CHECK_URL}?_t={int(time.time())}",
-                        headers={'User-Agent': f'ComputerMonitorControl/{APP_VERSION}'}
+                        headers={'User-Agent': f'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ComputerMonitorControl/{APP_VERSION}'}
                     )
-                    with urllib.request.urlopen(req, timeout=4) as resp:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
                         data = json.loads(resp.read().decode('utf-8'))
                         cloud_ver = str(data.get('version', '')).strip()
-                        if cloud_ver:
-                            self.after(0, lambda v=cloud_ver: self.on_version_checked(v))
+                    agent_ver = None
+                    try:
+                        with urllib.request.urlopen("http://127.0.0.1:5500/version", timeout=1.2) as a_resp:
+                            a_data = json.loads(a_resp.read().decode('utf-8'))
+                            agent_ver = str(a_data.get('version', '')).strip() or None
+                    except Exception:
+                        pass
+                    if cloud_ver:
+                        self.after(0, lambda cv=cloud_ver, av=agent_ver: self.on_version_checked(cv, av))
                 except Exception:
                     pass
                 time.sleep(120)
 
         threading.Thread(target=loop, daemon=True).start()
 
-    def on_version_checked(self, cloud_ver):
-        if cloud_ver == APP_VERSION:
+    def on_version_checked(self, cloud_ver, agent_ver=None):
+        needs_update = (cloud_ver != APP_VERSION) or (bool(agent_ver) and agent_ver != cloud_ver)
+        if not needs_update:
             self.lbl_version_status.config(text=f"v{APP_VERSION} (Latest 🟢)", fg="#10b981")
             self.btn_update_now.pack_forget()
         else:
-            self.lbl_version_status.config(text=f"v{APP_VERSION} (Update: v{cloud_ver} ⚠️)", fg="#f59e0b")
-            self.btn_update_now.pack(side="left", padx=(18, 6))
-            self.log(f"⚠️ NEW VERSION AVAILABLE: v{cloud_ver} (You are running v{APP_VERSION}). Click [⬇️ Update Now] to update.")
+            local_ver = agent_ver if (agent_ver and agent_ver != cloud_ver) else APP_VERSION
+            self.lbl_version_status.config(text=f"v{local_ver} (Update: v{cloud_ver} ⚠️)", fg="#f59e0b")
+            self.btn_update_now.pack(side="left", padx=(8, 0))
+            if self._last_logged_cloud_ver != cloud_ver:
+                self._last_logged_cloud_ver = cloud_ver
+                self.log(f"⚠️ NEW VERSION AVAILABLE: v{cloud_ver} (Running v{local_ver}). Click [⬇️ Update Now] to update.")
 
     def perform_update(self):
-        if not messagebox.askyesno("Update Agent", f"A new version of ComputerMonitor is available.\n\nWould you like to download and install the update now?"):
+        if not messagebox.askyesno("Update ComputerMonitor", "A new version of ComputerMonitor is available.\n\nWould you like to download and install the update now?"):
             return
 
         self.log("Starting update download from cloud...")
         self.btn_update_now.config(state="disabled", text="⏳ Updating...")
 
+        def ui_log(msg):
+            self.after(0, lambda m=msg: self.log(m))
+
+        def download_with_ua(url, dest_path, min_bytes=0):
+            req = urllib.request.Request(
+                f"{url}?_t={int(time.time())}",
+                headers={'User-Agent': f'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ComputerMonitorControl/{APP_VERSION}'}
+            )
+            with urllib.request.urlopen(req, timeout=45) as resp, open(dest_path, 'wb') as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            if not os.path.exists(dest_path) or os.path.getsize(dest_path) < min_bytes:
+                raise RuntimeError(f"Downloaded file is incomplete: {os.path.basename(dest_path)}")
+
         def run_update():
+            import shutil
+            staging_dir = os.path.join(os.environ.get('TEMP', 'C:\\Temp'), 'cm_update_staging')
             try:
-                # 1. Download updated agent binary
-                dl_url = f"{DASHBOARD_URL}/{EXE_NAME}"
-                temp_exe = os.path.join(BASE_DIR, f"{EXE_NAME}.new")
-                self.log(f"Downloading from {dl_url}...")
-                urllib.request.urlretrieve(dl_url, temp_exe)
+                os.makedirs(staging_dir, exist_ok=True)
+                staged_agent = os.path.join(staging_dir, EXE_NAME)
+                staged_control = os.path.join(staging_dir, "ComputerMonitorControl.exe")
+                staged_ver = os.path.join(staging_dir, "version.json")
 
-                # 2. Stop existing agent
-                self.log("Stopping old agent...")
-                self.stop_agent()
-                time.sleep(1.0)
+                # 1. Download updated Agent, Control Center, and version.json with browser User-Agent
+                ui_log(f"Downloading {EXE_NAME} from {DASHBOARD_URL}...")
+                download_with_ua(f"{DASHBOARD_URL}/{EXE_NAME}", staged_agent, min_bytes=1000000)
 
-                # 3. Replace executable
-                target_exe = os.path.join(BASE_DIR, EXE_NAME)
-                old_backup = os.path.join(BASE_DIR, f"{EXE_NAME}.bak")
-                if os.path.exists(target_exe):
-                    try:
-                        if os.path.exists(old_backup):
-                            os.remove(old_backup)
-                        os.rename(target_exe, old_backup)
-                    except Exception:
-                        pass
-                os.rename(temp_exe, target_exe)
+                ui_log("Downloading ComputerMonitorControl.exe...")
+                download_with_ua(f"{DASHBOARD_URL}/ComputerMonitorControl.exe", staged_control, min_bytes=1000000)
 
-                # 4. If system-wide task exists in ProgramData, update that too
-                if os.path.exists(PROGRAM_DATA_DIR):
-                    pdata_target = os.path.join(PROGRAM_DATA_DIR, EXE_NAME)
-                    try:
-                        import shutil
-                        shutil.copy2(target_exe, pdata_target)
-                    except Exception:
-                        pass
+                try:
+                    download_with_ua(f"{DASHBOARD_URL}/version.json", staged_ver, min_bytes=20)
+                except Exception:
+                    pass
 
-                self.log("Update installed successfully! Restarting agent...")
-                self.start_agent()
-                messagebox.showinfo("Update Complete", "ComputerMonitor Agent has been updated to the latest version!")
+                # 2. Check if SYSTEM task or ProgramData requires UAC elevation
+                task_check = run_cmd_hidden(["schtasks", "/query", "/tn", TASK_NAME, "/fo", "list", "/v"])
+                has_task = (task_check.returncode == 0)
+                is_sys_task = has_task and ("SYSTEM" in task_check.stdout.upper())
+                guard_check = run_cmd_hidden(["schtasks", "/query", "/tn", "ComputerMonitorGameGuard"])
+                has_guard = (guard_check.returncode == 0)
+                has_pdata = os.path.isdir(PROGRAM_DATA_DIR)
+                base_writable = os.access(BASE_DIR, os.W_OK)
+
+                needs_elevation = (is_sys_task or has_guard or has_pdata or not base_writable) and not is_admin()
+
+                # 3. Build PowerShell installer script to stop agent/watchdog, replace binaries (NTFS rename-safe), and restart
+                base_agent_dst = os.path.join(BASE_DIR, EXE_NAME)
+                pdata_agent_dst = os.path.join(PROGRAM_DATA_DIR, EXE_NAME)
+                ps_lines = [
+                    "$ErrorActionPreference = 'Continue'",
+                    "function Install-SafeBinary($src, $dst) {",
+                    "    $bak = \"$dst.old\"",
+                    "    Remove-Item -Path $bak -Force -ErrorAction SilentlyContinue",
+                    "    if (Test-Path $dst) { Move-Item -Path $dst -Destination $bak -Force -ErrorAction SilentlyContinue }",
+                    "    Copy-Item -Path $src -Destination $dst -Force",
+                    "}",
+                    "Stop-ScheduledTask -TaskName 'ComputerMonitorGameGuard' -ErrorAction SilentlyContinue",
+                    f"Stop-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue",
+                    f"Stop-Process -Name '{EXE_NAME.replace('.exe', '')}' -Force -ErrorAction SilentlyContinue",
+                    "Start-Sleep -Milliseconds 1000",
+                    f"Install-SafeBinary '{staged_agent}' '{base_agent_dst}'",
+                ]
+                if os.path.exists(staged_ver):
+                    ps_lines.append(f"Copy-Item -Path '{staged_ver}' -Destination '{os.path.join(BASE_DIR, 'version.json')}' -Force")
+                if has_pdata:
+                    ps_lines.append(f"Install-SafeBinary '{staged_agent}' '{pdata_agent_dst}'")
+                    if os.path.exists(staged_ver):
+                        ps_lines.append(f"Copy-Item -Path '{staged_ver}' -Destination '{os.path.join(PROGRAM_DATA_DIR, 'version.json')}' -Force")
+
+                if has_task:
+                    ps_lines.append(f"Start-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue")
+                else:
+                    run_exe = os.path.join(PROGRAM_DATA_DIR, EXE_NAME) if (has_pdata and os.path.exists(os.path.join(PROGRAM_DATA_DIR, EXE_NAME))) else os.path.join(BASE_DIR, EXE_NAME)
+                    ps_lines.append(f"Start-Process -FilePath '{run_exe}' -ArgumentList '--background' -WorkingDirectory '{BASE_DIR}' -WindowStyle Hidden")
+
+                if has_guard:
+                    ps_lines.append("Start-ScheduledTask -TaskName 'ComputerMonitorGameGuard' -ErrorAction SilentlyContinue")
+
+                apply_ps1 = os.path.join(staging_dir, "cm_apply_update.ps1")
+                with open(apply_ps1, 'w', encoding='utf-8') as f:
+                    f.write("\n".join(ps_lines) + "\n")
+
+                ui_log("Applying update and restarting background agent...")
+                if needs_elevation:
+                    ui_log("Requesting Administrator permission via UAC to update system service...")
+                    elev_cmd = f"Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{apply_ps1}\"' -Verb RunAs -Wait"
+                    res = run_cmd_hidden(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", elev_cmd])
+                    if res.returncode != 0:
+                        raise RuntimeError(res.stderr.strip() or "Administrator permission was cancelled or failed.")
+                else:
+                    res = run_cmd_hidden(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", apply_ps1])
+                    if res.returncode != 0 and res.stderr.strip():
+                        raise RuntimeError(res.stderr.strip())
+
+                def finish_on_main():
+                    self.update_ui_status()
+                    if getattr(sys, 'frozen', False):
+                        curr_ctrl = os.path.abspath(sys.executable)
+                        ctrl_bak = curr_ctrl + ".old"
+                        replaced_inline = False
+                        try:
+                            if os.path.exists(ctrl_bak):
+                                try:
+                                    os.remove(ctrl_bak)
+                                except Exception:
+                                    pass
+                            os.replace(curr_ctrl, ctrl_bak)
+                            shutil.copy2(staged_control, curr_ctrl)
+                            replaced_inline = True
+                        except Exception:
+                            replaced_inline = False
+
+                        self.log("Update installed! Restarting Control Center...")
+                        messagebox.showinfo("Update Complete", "✅ ComputerMonitor Agent & Control Center updated to the latest version!\n\nControl Center will now restart.")
+                        flags = 0x08000000 if sys.platform == 'win32' else 0
+                        if replaced_inline:
+                            subprocess.Popen([curr_ctrl], cwd=BASE_DIR)
+                        else:
+                            bat_path = os.path.join(staging_dir, "cm_self_update_control.bat")
+                            bat_content = (
+                                "@echo off\n"
+                                "for /L %%i in (1,1,15) do (\n"
+                                f"    move /y \"{curr_ctrl}\" \"{ctrl_bak}\" >nul 2>&1\n"
+                                f"    copy /y \"{staged_control}\" \"{curr_ctrl}\" >nul 2>&1 && goto :launched\n"
+                                "    timeout /t 1 /nobreak >nul\n"
+                                ")\n"
+                                ":launched\n"
+                                f"start \"\" \"{curr_ctrl}\"\n"
+                                "del \"%~f0\"\n"
+                            )
+                            with open(bat_path, 'w', encoding='utf-8') as bf:
+                                bf.write(bat_content)
+                            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=flags)
+                        self.destroy()
+                        os._exit(0)
+                    else:
+                        try:
+                            shutil.copy2(staged_control, os.path.join(BASE_DIR, "ComputerMonitorControl.exe"))
+                        except Exception:
+                            pass
+                        self.btn_update_now.config(state="normal", text="⬇️ Update Now")
+                        self.btn_update_now.pack_forget()
+                        self.lbl_version_status.config(text=f"v{APP_VERSION} (Latest 🟢)", fg="#10b981")
+                        self.log("Update installed successfully!")
+                        messagebox.showinfo("Update Complete", "✅ ComputerMonitor has been updated to the latest version!")
+
+                self.after(0, finish_on_main)
             except Exception as err:
-                self.log(f"Update failed: {err}")
-                messagebox.showerror("Update Error", f"Failed to update agent: {err}")
-            finally:
-                self.btn_update_now.config(state="normal", text="⬇️ Update Now")
+                err_msg = str(err)
+                def show_err():
+                    self.log(f"Update failed: {err_msg}")
+                    self.btn_update_now.config(state="normal", text="⬇️ Update Now")
+                    messagebox.showerror("Update Error", f"Failed to update ComputerMonitor:\n\n{err_msg}")
+                self.after(0, show_err)
 
         threading.Thread(target=run_update, daemon=True).start()
 
