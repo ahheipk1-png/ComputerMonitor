@@ -78,7 +78,7 @@ try:
 except ImportError:
     HAS_PSUTIL = False
 
-AGENT_VERSION = "4.9.1"
+AGENT_VERSION = "4.9.2"
 
 # Lock Timer State for Delayed Workstation Locking
 CURRENT_LOCK_EVENT = None
@@ -1241,6 +1241,11 @@ def trigger_agent_update():
                     with open(bat_path, 'w') as f:
                         f.write(
                             f"@echo off\n"
+                            f"set _PYI_APPLICATION_HOME_DIR=\n"
+                            f"set _PYI_ARCHIVE_FILE=\n"
+                            f"set _PYI_PARENT_PROCESS_LEVEL=\n"
+                            f"set _PYI_SPLASH_IPC=\n"
+                            f"set _MEIPASS2=\n"
                             f"timeout /t 2 /nobreak >nul\n"
                             f"taskkill /f /im ComputerMonitorAgent.exe >nul 2>&1\n"
                             f"move /y \"{new_exe}\" \"{curr_exe}\" >nul\n"
@@ -1248,8 +1253,9 @@ def trigger_agent_update():
                             f"start \"\" \"{curr_exe}\" --background\n"
                             f"del \"%~f0\"\n"
                         )
+                    clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith('_PYI') and k.upper() not in ('_MEIPASS', '_MEIPASS2')}
                     creationflags = 0x08000000 if sys.platform == 'win32' else 0
-                    subprocess.Popen(['cmd.exe', '/c', bat_path], creationflags=creationflags)
+                    subprocess.Popen(['cmd.exe', '/c', bat_path], creationflags=creationflags, env=clean_env)
                     os._exit(0)
     except Exception:
         pass

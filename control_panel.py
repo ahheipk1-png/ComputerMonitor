@@ -25,7 +25,7 @@ EXE_NAME = "ComputerMonitorAgent.exe"
 TASK_NAME = "ComputerMonitorAgent"
 DASHBOARD_URL = "https://computermonitor.pages.dev"
 METRICS_URL = "http://127.0.0.1:5500/metrics"
-APP_VERSION = "4.9.1"
+APP_VERSION = "4.9.2"
 VERSION_CHECK_URL = "https://computermonitor.pages.dev/version.json"
 
 # Base directory where files live (handle PyInstaller frozen mode)
@@ -148,10 +148,25 @@ def ensure_agent_exe():
     return False
 
 
+def get_clean_env():
+    """Return os.environ stripped of PyInstaller onefile internal variables
+    so spawned executables launch as fresh top-level processes without bootloader conflicts."""
+    env = os.environ.copy()
+    meipass = getattr(sys, '_MEIPASS', None)
+    for k in list(env.keys()):
+        ku = k.upper()
+        if ku.startswith('_PYI') or ku in ('_MEIPASS', '_MEIPASS2', 'TCL_LIBRARY', 'TK_LIBRARY'):
+            env.pop(k, None)
+    if meipass and 'PATH' in env:
+        parts = [p for p in env['PATH'].split(os.pathsep) if p and os.path.normcase(p) != os.path.normcase(meipass)]
+        env['PATH'] = os.pathsep.join(parts)
+    return env
+
+
 def run_cmd_hidden(cmd_list):
     """Run command without popping up any command prompt window."""
     flags = 0x08000000 if sys.platform == 'win32' else 0
-    return subprocess.run(cmd_list, capture_output=True, text=True, creationflags=flags)
+    return subprocess.run(cmd_list, capture_output=True, text=True, creationflags=flags, env=get_clean_env())
 
 
 def run_elevated_bat(bat_path):
@@ -526,12 +541,20 @@ class App(tk.Tk):
                         self.log("Update installed! Restarting Control Center...")
                         messagebox.showinfo("Update Complete", "✅ ComputerMonitor Agent & Control Center updated to the latest version!\n\nControl Center will now restart.")
                         flags = 0x08000000 if sys.platform == 'win32' else 0
+                        clean_env = get_clean_env()
                         if replaced_inline:
-                            subprocess.Popen([curr_ctrl], cwd=BASE_DIR)
+                            subprocess.Popen(["cmd.exe", "/c", "start", "", curr_ctrl], cwd=BASE_DIR, creationflags=flags, env=clean_env)
                         else:
                             bat_path = os.path.join(staging_dir, "cm_self_update_control.bat")
                             bat_content = (
                                 "@echo off\n"
+                                "set _PYI_APPLICATION_HOME_DIR=\n"
+                                "set _PYI_ARCHIVE_FILE=\n"
+                                "set _PYI_PARENT_PROCESS_LEVEL=\n"
+                                "set _PYI_SPLASH_IPC=\n"
+                                "set _MEIPASS2=\n"
+                                "set TCL_LIBRARY=\n"
+                                "set TK_LIBRARY=\n"
                                 "for /L %%i in (1,1,15) do (\n"
                                 f"    move /y \"{curr_ctrl}\" \"{ctrl_bak}\" >nul 2>&1\n"
                                 f"    copy /y \"{staged_control}\" \"{curr_ctrl}\" >nul 2>&1 && goto :launched\n"
@@ -543,7 +566,7 @@ class App(tk.Tk):
                             )
                             with open(bat_path, 'w', encoding='utf-8') as bf:
                                 bf.write(bat_content)
-                            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=flags)
+                            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=flags, env=clean_env)
                         self.destroy()
                         os._exit(0)
                     else:
@@ -710,7 +733,7 @@ class App(tk.Tk):
         target = AGENT_EXE_PATH
         self.log(f"Starting agent: {os.path.basename(target)}...")
         try:
-            subprocess.Popen([target, "--background"], cwd=BASE_DIR, creationflags=0x08000000)
+            subprocess.Popen([target, "--background"], cwd=BASE_DIR, creationflags=0x08000000, env=get_clean_env())
             self.log("Agent process launched silently.")
             time.sleep(0.5)
             self.update_ui_status()

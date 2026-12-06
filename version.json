@@ -1,7 +1,7 @@
 {
-  "version": "4.9.1",
-  "build_timestamp": 1796526900,
+  "version": "4.9.2",
+  "build_timestamp": 1796530600,
   "min_supported_agent": "4.0.0",
-  "release_notes": "Fix Control Center Update Now downloader (Cloudflare 403 User-Agent, UAC SYSTEM task replacement, and Control Center self-update) and update dashboard Master Password",
+  "release_notes": "Fix PyInstaller onefile restart environment inheritance (Security validation failure) when Control Center self-restarts after Update Now",
   "download_url": "https://computermonitor.pages.dev/ComputerMonitor.7z"
 }
